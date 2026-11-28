@@ -23,7 +23,9 @@ const BLOCK_STARTS: [&str; 2] = ["Worksharing:", "Revit Build:"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BasicFileInfo {
-    /// The release year, `2024`.
+    /// The release year, `2024`; 0 where the file names none. Revit 2012 and older may write only a bare build date
+    /// (`20080321_1900`): it gives the year after it, which holds for the builds measured (2007 to 2011) and is not a
+    /// rule Autodesk states.
     pub release: u32,
     /// `20230308_1635(x64)`.
     pub build: Option<String>,
@@ -56,6 +58,8 @@ impl BasicFileInfo {
         let release = find("Format")
             .and_then(year)
             .or_else(|| find("Revit Build").and_then(|v| v.split_once("Autodesk Revit ")).and_then(|(_, rest)| year(rest)))
+            .or_else(|| find("Revit Build").and_then(named_year))
+            .or_else(|| find("Revit Build").and_then(year_after_build_date))
             .ok_or_else(|| bad("names no release (no `Format` or `Revit Build` line with a year)"))?;
         let build = find("Build").map(str::to_string).or_else(|| find("Revit Build").and_then(legacy_build));
         let own = |key: &str| find(key).map(str::to_string);
@@ -87,6 +91,23 @@ fn year(text: &str) -> Option<u32> {
     let digits = text.trim().get(..4)?;
     let year: u32 = digits.parse().ok()?;
     (2000..=2100).contains(&year).then_some(year)
+}
+
+/// The first word of four digits that is a year after `Autodesk Revit`, a product's name between them:
+/// `Autodesk Revit Architecture 2010 (Build: 20090317_2115)` gives 2010.
+fn named_year(line: &str) -> Option<u32> {
+    let (_, rest) = line.split_once("Autodesk Revit")?;
+    rest.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| w.len() == 4 && w.bytes().all(|b| b.is_ascii_digit())).find_map(year)
+}
+
+/// A bare build date, `20080321_1900`, gives the release of the year after it (2009).
+fn year_after_build_date(line: &str) -> Option<u32> {
+    let line = line.trim();
+    let date = line.get(..8).filter(|d| d.bytes().all(|b| b.is_ascii_digit()))?;
+    if line.as_bytes().get(8) != Some(&b'_') {
+        return None;
+    }
+    year(date).map(|y| y + 1)
 }
 
 /// `Autodesk Revit 2016 (Build: 20150220_1515(x64))` gives `20150220_1515(x64)`.
@@ -153,7 +174,21 @@ fn text(value: &[u8]) -> String {
 
 impl crate::Revit {
     /// Reads and parses `BasicFileInfo`.
+    /// A file with no `BasicFileInfo` (some of Revit 2012 and older) gives one of release 0 with nothing else in it.
     pub fn basic_file_info(&mut self) -> Result<BasicFileInfo> {
+        if self.stream_len(crate::BASIC_FILE_INFO).is_none() {
+            return Ok(BasicFileInfo {
+                release: 0,
+                build: None,
+                guid: None,
+                locale: None,
+                worksharing: None,
+                username: None,
+                last_save_path: None,
+                central_model_path: None,
+                properties: Vec::new(),
+            });
+        }
         BasicFileInfo::parse(&self.read_stream(crate::BASIC_FILE_INFO)?)
     }
 }

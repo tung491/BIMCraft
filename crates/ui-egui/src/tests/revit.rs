@@ -10,7 +10,7 @@ use std::time::Duration;
 use bimcraft_core::import::Imported;
 
 use super::*;
-use crate::revit::{Importer, open_extensions};
+use crate::revit::{FamilyImporter, Importer, LoadedFamily, open_extensions};
 use crate::{OsEvent, Status};
 
 /// What a Revit import brings: a project named Survey with one wall, and `notes` for what it left out.
@@ -465,4 +465,162 @@ fn while_the_report_is_up_the_keys_belong_to_it() {
     r.h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
     r.h.step();
     assert!(Arc::ptr_eq(&model, &r.h.state().session.model) && r.project() == "Survey", "Ctrl+N started a project under the report");
+}
+
+// ---------- Revit families: loaded into the open project ----------
+
+/// A family read from `box.rfa`: one mesh form of one triangle in the material Zinc. Its commands leave the `material`
+/// out when the project has Zinc, and load it as `Box (2)` when the project has a family `Box`.
+fn box_family(name: &'static str) -> LoadedFamily {
+    LoadedFamily {
+        name: name.to_string(),
+        category: "generic".to_string(),
+        schema: "Revit 2017".to_string(),
+        notes: Vec::new(),
+        commands: Box::new(move |has_material, has_family| {
+            let name = if has_family(name) { format!("{name} (2)") } else { name.to_string() };
+            let definition =
+                json!({"types": {"Box": {}}, "forms": [{"mesh": [[[0, 0, 0], [300, 0, 0], [0, 300, 0]]], "material": "Zinc"}]});
+            let mut commands = Vec::new();
+            if !has_material("Zinc") {
+                commands.push(("material", json!({"name": "Zinc"})));
+            }
+            commands.push(("family", json!({"name": name, "definition": definition})));
+            (name, commands)
+        }),
+    }
+}
+
+/// The app on a project of four walls, with a family reader that answers `answer()`, and the files it was asked for.
+fn family_rig(answer: impl Fn() -> Result<LoadedFamily, String> + Send + Sync + 'static) -> Rig {
+    let mut r = rig(|| Err("not a project".into()));
+    let log = Arc::clone(&r.asked);
+    let reader: FamilyImporter = Arc::new(move |path: &Path| {
+        log.lock().unwrap().push(path.to_path_buf());
+        answer()
+    });
+    r.h.state_mut().revit_family = Some(reader);
+    r
+}
+
+#[test]
+fn a_revit_family_loads_into_the_open_project() {
+    let mut r = family_rig(|| Ok(box_family("Box")));
+    let (name, count) = (r.project(), r.h.state().session.model.elements.len());
+    assert!(r.h.state_mut().open_path(Path::new("/families/box.rfa")));
+    r.done();
+    let model = &r.h.state().session.model;
+    assert_eq!((model.name.clone(), model.elements.len()), (name, count), "the project stays the one that was open");
+    assert!(model.families.contains_key("Box") && model.materials.contains_key("Zinc"), "{:?}", r.status());
+    assert!(!r.status().error, "{:?}", r.status());
+    // One undo takes the family and its material away together.
+    r.h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    r.h.step();
+    let model = &r.h.state().session.model;
+    assert!(!model.families.contains_key("Box") && !model.materials.contains_key("Zinc"));
+}
+
+#[test]
+fn the_family_reader_stays_attached_after_a_project_comes_in() {
+    let mut r = family_rig(|| Ok(box_family("Box")));
+    r.open("/families/a.rfa");
+    r.done();
+    new_project(&mut r.h);
+    r.open("/families/b.rfa");
+    r.done();
+    assert_eq!(r.asked.lock().unwrap().len(), 2, "a new window state would have lost it");
+    assert!(r.h.state().session.model.families.contains_key("Box"));
+}
+
+#[test]
+fn a_family_file_the_reader_refuses_leaves_the_project_and_says_why() {
+    let mut r = family_rig(|| Err("not a Revit file: its container is damaged".into()));
+    let model = Arc::clone(&r.h.state().session.model);
+    r.open("/families/bad.rfa");
+    r.done();
+    let status = r.status();
+    assert!(status.error && status.text == "Couldn't open bad.rfa: not a Revit file: its container is damaged", "{status:?}");
+    assert!(Arc::ptr_eq(&model, &r.h.state().session.model) && !r.h.state().dirty());
+}
+
+#[test]
+fn a_family_reader_that_panics_is_a_message_and_the_window_goes_on() {
+    let mut r = family_rig(|| panic!("boom"));
+    let model = Arc::clone(&r.h.state().session.model);
+    r.open("/families/bad.rfa");
+    r.done();
+    let status = r.status();
+    assert!(status.error && status.text == "Couldn't open bad.rfa: the Revit reader stopped on this file (boom)", "{status:?}");
+    assert!(Arc::ptr_eq(&model, &r.h.state().session.model));
+    r.open("/families/again.rfa");
+    r.done();
+    assert_eq!(r.asked.lock().unwrap().len(), 2);
+}
+
+/// A family reader that waits for the test to release it, then brings `box_family("Box")`: send once for each file.
+fn gated_family() -> (Rig, std::sync::mpsc::Sender<()>) {
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    let r = family_rig(move || {
+        gate.lock().map_err(|e| e.to_string())?.recv_timeout(Duration::from_secs(20)).map_err(|e| e.to_string())?;
+        Ok(box_family("Box"))
+    });
+    (r, release)
+}
+
+#[test]
+fn a_second_family_asked_for_while_one_is_read_is_not_started_and_of_two_at_once_the_last_wins() {
+    let (mut r, release) = gated_family();
+    assert!(r.h.state_mut().open_path(Path::new("/families/first.rfa")));
+    assert!(!r.h.state_mut().open_path(Path::new("/families/second.rfa")), "one at a time, whoever asks");
+    release.send(()).unwrap();
+    r.done();
+    assert_eq!(r.asked.lock().unwrap().len(), 1);
+    let (mut r, release) = gated_family();
+    release.send(()).unwrap();
+    r.inbox.borrow_mut().push(OsEvent::Open("/families/a.rfa".into()));
+    r.inbox.borrow_mut().push(OsEvent::Open("/families/b.rfa".into()));
+    r.h.step();
+    r.done();
+    assert_eq!(*r.asked.lock().unwrap(), [PathBuf::from("/families/b.rfa")]);
+}
+
+#[test]
+fn a_family_loads_under_a_fresh_name_beside_one_of_its_name() {
+    let mut r = family_rig(|| Ok(box_family("Box")));
+    r.open("/families/box.rfa");
+    r.done();
+    let first = r.h.state().session.model.families.get("Box").cloned();
+    r.open("/families/box.rfa");
+    r.done();
+    let families = &r.h.state().session.model.families;
+    assert!(families.contains_key("Box") && families.contains_key("Box (2)"), "{:?}", r.status());
+    assert_eq!(families.get("Box").cloned(), first, "the family the project had is unchanged");
+    assert!(r.status().text.contains("Box (2)"), "{:?}", r.status());
+}
+
+#[test]
+fn a_family_loads_into_a_project_with_unsaved_changes_without_asking() {
+    // A family replaces nothing, so there is nothing to save first.
+    let mut r = family_rig(|| Ok(box_family("Box")));
+    r.h.state_mut().session.execute("wall", &json!({"points": [[0, 0], [0, 9000]]})).unwrap();
+    r.open("/families/box.rfa");
+    r.done();
+    assert!(r.h.query_by_label_contains("Save changes to").is_none());
+    assert!(r.h.state().session.model.families.contains_key("Box"));
+}
+
+#[test]
+fn a_family_read_that_gives_no_family_to_load_says_so_and_loads_nothing() {
+    let mut r = family_rig(|| {
+        let mut empty = box_family("Box");
+        empty.commands = Box::new(|_, _| ("Box".to_string(), Vec::new()));
+        Ok(empty)
+    });
+    let model = Arc::clone(&r.h.state().session.model);
+    r.open("/families/box.rfa");
+    r.done();
+    let status = r.status();
+    assert!(status.error && status.text.starts_with("Couldn't open box.rfa: "), "{status:?}");
+    assert!(Arc::ptr_eq(&model, &r.h.state().session.model));
 }

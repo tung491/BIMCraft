@@ -139,11 +139,17 @@ fn the_fence_is_written_into_the_policy_documents() {
 mod columns;
 mod decoders;
 mod ducts;
+mod family_constraints;
+mod family_doc;
+mod family_forms;
+mod family_nested;
+mod family_types;
 mod floors;
 mod framing;
 mod generic;
 mod import;
 mod inventory;
+mod legacy;
 mod metadata;
 mod openings;
 mod pipes;
@@ -544,6 +550,54 @@ fn all_samples() -> Vec<PathBuf> {
     }
     out.sort();
     out
+}
+
+/// The Revit family samples, when `BIMCRAFT_RFA_SAMPLES` names folders of them (parted like a `PATH`), every file whose
+/// extension is `rfa` in any case. Autodesk's files are never committed, so these tests skip without it.
+fn rfa_samples() -> Vec<PathBuf> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if crate::is_family_file(&path) {
+                out.push(path);
+            }
+        }
+    }
+    let Some(dirs) = std::env::var_os("BIMCRAFT_RFA_SAMPLES") else { return Vec::new() };
+    let mut out = Vec::new();
+    for dir in std::env::split_paths(&dirs) {
+        walk(&dir, &mut out);
+    }
+    out.sort();
+    out
+}
+
+/// A sample's name in a test's output and in a finding: sixteen hex digits of its bytes' FNV-1a hash and its
+/// release (0 where it names none), never its file name.
+fn sample_id(path: &Path) -> String {
+    let hash = std::fs::read(path)
+        .unwrap_or_default()
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3));
+    format!("{hash:016x}-{}", release_of(path).unwrap_or(0))
+}
+
+/// The release a sample's `BasicFileInfo` names, `None` when it does not open.
+fn release_of(path: &Path) -> Option<u32> {
+    Revit::open(path, Limits::default()).ok().and_then(|mut r| r.basic_file_info().ok()).map(|b| b.release)
+}
+
+/// For the owner alone: maps each family sample's id to its file. Its output is never pasted into a commit, a finding
+/// or a plan file.
+#[test]
+#[ignore]
+fn sample_ids_for_the_owner() {
+    for path in rfa_samples() {
+        println!("{} {}", sample_id(&path), path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default());
+    }
 }
 
 /// Whether a release of the architectural basic sample is one rvt-rs's export (the numbers in `rvt_rs.rs`) was made from, 2023 to

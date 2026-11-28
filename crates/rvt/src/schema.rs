@@ -66,6 +66,8 @@ pub struct Schema {
     pub parsed_bytes: usize,
     /// Why reading stopped early; none when it reached the end.
     pub stopped: Option<String>,
+    /// Whether each class ends in a GUID count, as Revit 2015 and later write it; false for the older grammar.
+    pub guid_counts: bool,
 }
 
 impl Schema {
@@ -83,8 +85,21 @@ impl Schema {
 
     /// Reads the inflated, page-stripped `Formats/Latest`. Classes before a record that breaks the grammar are kept, and
     /// `stopped` says why reading ended there.
+    ///
+    /// Revit 2015 and later end each class with a GUID count; Revit 2012 and older end it after its last field. The first
+    /// grammar is tried first; when it stops early the older one is tried, and kept only when it reads to the end and finds
+    /// more classes. [`Schema::guid_counts`] says which was kept.
     pub fn parse(data: &[u8]) -> Schema {
-        let mut reader = Reader { data, next_tag: FIRST_TAG, classes: Vec::new() };
+        let first = Self::parse_with(data, true);
+        if first.stopped.is_none() {
+            return first;
+        }
+        let older = Self::parse_with(data, false);
+        if older.stopped.is_none() && older.classes.len() > first.classes.len() { older } else { first }
+    }
+
+    fn parse_with(data: &[u8], guids: bool) -> Schema {
+        let mut reader = Reader { data, next_tag: FIRST_TAG, classes: Vec::new(), guids };
         let mut at = 0;
         let stopped = loop {
             if at + 2 > data.len() {
@@ -109,7 +124,7 @@ impl Schema {
             }
         };
         reader.classes.sort_by_key(|class| class.tag);
-        Schema { classes: reader.classes, parsed_bytes: at, stopped }
+        Schema { classes: reader.classes, parsed_bytes: at, stopped, guid_counts: guids }
     }
 }
 
@@ -126,6 +141,8 @@ struct Reader<'a> {
     data: &'a [u8],
     next_tag: u16,
     classes: Vec<Class>,
+    /// Whether a class ends in a GUID count and its GUIDs.
+    guids: bool,
 }
 
 impl Reader<'_> {
@@ -252,13 +269,15 @@ impl Reader<'_> {
             fields.push(Field { name, ty });
             p = end;
         }
-        let guids = Self::need(self.u32(p), "GUID count", p)? as usize;
-        p += 4;
-        p = guids
-            .checked_mul(16)
-            .and_then(|len| p.checked_add(len))
-            .filter(|end| *end <= self.data.len() && guids <= MAX_GUIDS)
-            .ok_or_else(|| format!("GUID count {guids} at {:#x}", p - 4))?;
+        if self.guids {
+            let guids = Self::need(self.u32(p), "GUID count", p)? as usize;
+            p += 4;
+            p = guids
+                .checked_mul(16)
+                .and_then(|len| p.checked_add(len))
+                .filter(|end| *end <= self.data.len() && guids <= MAX_GUIDS)
+                .ok_or_else(|| format!("GUID count {guids} at {:#x}", p - 4))?;
+        }
         self.classes.push(Class { tag, name, base, version, field_count, fields });
         Ok((tag, p))
     }

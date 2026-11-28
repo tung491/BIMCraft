@@ -39,6 +39,19 @@ fn basic_file_info_without_a_username_has_none_and_an_older_release_is_read_from
 }
 
 #[test]
+fn a_revit_build_line_with_a_product_name_before_the_year_gives_the_release() {
+    let line = "Autodesk Revit Architecture 2010 (Build: 20090317_2115)";
+    let bytes = fixture::basic_file_info(&Basic { revit_build: Some(line), ..Basic::default() });
+    assert_eq!(crate::info::BasicFileInfo::parse(&bytes).unwrap().release, 2010);
+}
+
+#[test]
+fn a_bare_build_date_gives_the_release_of_the_year_after() {
+    let bytes = fixture::basic_file_info(&Basic { revit_build: Some("20080321_1900"), ..Basic::default() });
+    assert_eq!(crate::info::BasicFileInfo::parse(&bytes).unwrap().release, 2009);
+}
+
+#[test]
 fn basic_file_info_that_is_not_what_revit_writes_is_an_error_that_says_so() {
     for bytes in [Vec::new(), vec![0u8; 100], b"just some text".to_vec(), noise(5000)] {
         let e = crate::info::BasicFileInfo::parse(&bytes).unwrap_err();
@@ -336,5 +349,60 @@ fn every_samples_metadata_and_schema_match_what_rvt_rs_reads_on_the_same_file() 
             assert!(schema.tag(name).is_some(), "{name}");
         }
         assert_eq!(schema.by_tag(schema.tag("Level").unwrap()).map(|c| c.name.as_str()), Some("Level"));
+    }
+}
+
+#[test]
+fn a_schema_with_no_guid_counts_reads_to_its_end() {
+    // Revit 2012 and older end a class after its last field, with no GUID count.
+    let classes = [
+        Class { name: "First", fields: &["m_a"], base: None },
+        Class { name: "Second", fields: &["m_b", "m_c"], base: None },
+        Class { name: "Third", fields: &[], base: None },
+    ];
+    let schema = crate::schema::Schema::parse(&fixture::schema_with(&classes, false));
+    assert_eq!((schema.classes.len(), schema.stopped.as_deref()), (3, None));
+    let names: Vec<&str> = schema.classes[1].fields.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["m_b", "m_c"]);
+    assert!(!schema.guid_counts);
+    assert!(crate::schema::Schema::parse(&fixture::schema(&classes)).guid_counts);
+}
+
+#[test]
+fn a_file_with_revits_streams_and_no_basic_file_info_opens_with_no_release() {
+    // Two of the old family samples hold the schema, the element table and a partition, and no `BasicFileInfo`.
+    let schema = paged(&gzip(&fixture::schema(&[Class { name: "A", fields: &[], base: None }])));
+    let bytes = container(&[("Formats/Latest", &schema), ("Global/ElemTable", &[0u8; 8]), ("Partitions/1", &[0u8; 8])]);
+    let mut r = Revit::from_bytes(bytes, Limits::default()).unwrap();
+    let info = r.basic_file_info().unwrap();
+    assert_eq!((info.release, info.build, info.properties.len()), (0, None, 0));
+    // Without them it is some other Compound File.
+    let other = container(&[("Formats/Latest", &schema), ("Contents", &[0u8; 8])]);
+    let e = Revit::from_bytes(other, Limits::default()).unwrap_err();
+    assert!(e.to_string().contains("but not a Revit one"), "{e}");
+}
+
+/// The family samples of Revit 2012 and older (release below 2015, 0 included) open, and read their schema to the end.
+/// Prints, per sample, its class count, which grammar was kept, and whether it has `PartAtom` and `ProjectInformation`.
+/// Skips when `BIMCRAFT_RFA_SAMPLES` is unset.
+#[test]
+fn old_family_files_open_and_read_their_schema() {
+    for path in super::rfa_samples() {
+        let id = super::sample_id(&path);
+        let mut r = Revit::open(&path, Limits::default()).unwrap_or_else(|e| panic!("{id}: {e}"));
+        let release = r.basic_file_info().unwrap_or_else(|e| panic!("{id}: {e}")).release;
+        if release >= 2015 {
+            continue;
+        }
+        let schema = r.schema().unwrap_or_else(|e| panic!("{id}: {e}"));
+        let (atom, info) = (r.stream_len("PartAtom").is_some(), r.stream_len("ProjectInformation").is_some());
+        println!(
+            "{id} release {release}: {} classes, guid counts {}, PartAtom {atom}, ProjectInformation {info}",
+            schema.classes.len(),
+            schema.guid_counts
+        );
+        assert_eq!(schema.stopped, None, "{id}");
+        assert!(schema.classes.len() > 2000, "{id}: {} classes", schema.classes.len());
+        assert!(schema.tag("GElement").is_some(), "{id}: no GElement");
     }
 }

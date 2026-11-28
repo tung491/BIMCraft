@@ -70,6 +70,11 @@ const STAIR_PARTS: &[i64] = &[-2_000_919, -2_000_920, -2_000_123];
 /// A truss's or a beam system's: structural framing.
 const FRAMES: &[i64] = &[crate::framing::OST_STRUCTURAL_FRAMING];
 
+/// The BIMCraft category of the kind whose Revit category is named `name` (`Generic Models`).
+pub(crate) fn category_named(name: &str) -> Option<Category> {
+    KINDS.iter().find(|(_, n, ..)| *n == name).map(|(_, _, c, ..)| *c)
+}
+
 /// The categories whose placed elements come in as boxes: Revit's id, the family's name and kind, what one is called in the notes, and
 /// how its box stands for it.
 pub(crate) const KINDS: [(i64, &str, Category, &str, Shape); 38] = [

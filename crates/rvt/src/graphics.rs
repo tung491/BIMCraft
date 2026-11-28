@@ -142,6 +142,11 @@ impl<'s> Layouts<'s> {
     pub(crate) fn get<'v>(&self, o: &'v Obj, name: &str) -> Option<&'v Value> {
         self.field(o.tag, &o.values, name)
     }
+
+    /// Whether the class `tag` has a field `name`, its own or a base's.
+    pub(crate) fn has(&self, tag: u16, name: &str) -> bool {
+        self.fields.get(&tag).is_some_and(|fields| fields.iter().any(|f| f.name == name))
+    }
 }
 
 type Step<T> = std::result::Result<T, String>;
@@ -421,18 +426,34 @@ fn drawn_by(tree: &Tree, layouts: &Layouts, node: &Obj) -> Step<(u32, crate::pla
     Ok((symbol, crate::placement::Transform { axes, origin }))
 }
 
-/// Where the trees of the family types `ids` start in `bytes`: each type's id and the byte after the tag of `GElement`, where the
-/// type's id is the `u64` sixteen bytes before the tag and the `m_tag` of the root's `GInfo` (the `u32` eight bytes into it).
+/// Where the trees of the family types `ids` start in `bytes`: each type's id and the byte after the tag of `GElement`.
+///
+/// The type's id is written twice round the tag, in one of two layouts:
+/// - from Revit 2024 on, a `u64` sixteen bytes before the tag and the `m_tag` of the root's `GInfo`, a `u32` ten bytes
+///   after the tag's start;
+/// - before it (measured on 2015, 2017 and 2021; 2022 and 2023 were not measured), a `u32` twelve bytes before the tag
+///   and a `u32` two bytes after its start.
+///
+/// A partition is read by one layout only, whichever finds more trees (the newer on a tie), so a chance pattern of the
+/// other cannot name a tree that replaces a true one.
 pub(crate) fn roots(bytes: &[u8], layouts: &Layouts, ids: &BTreeSet<u32>) -> Vec<(u32, usize)> {
     let tag = layouts.element.to_le_bytes();
     let u32_at = |at: usize| bytes.get(at..at.checked_add(4)?).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes);
     let u64_at = |at: usize| bytes.get(at..at.checked_add(8)?).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes);
-    let mut out = Vec::new();
+    let (mut a, mut b) = (Vec::new(), Vec::new());
     for p in memchr::memmem::find_iter(bytes, &tag) {
-        let (Some(before), Some(id)) = (p.checked_sub(16).and_then(u64_at), u32_at(p + 10)) else { continue };
-        if before == u64::from(id) && ids.contains(&id) {
-            out.push((id, p + 2));
+        if let (Some(before), Some(id)) = (p.checked_sub(16).and_then(u64_at), u32_at(p + 10))
+            && before == u64::from(id)
+            && ids.contains(&id)
+        {
+            a.push((id, p + 2));
+        }
+        if let (Some(before), Some(id)) = (p.checked_sub(12).and_then(u32_at), u32_at(p + 2))
+            && before == id
+            && ids.contains(&id)
+        {
+            b.push((id, p + 2));
         }
     }
-    out
+    if b.len() > a.len() { b } else { a }
 }

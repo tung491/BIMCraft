@@ -63,6 +63,9 @@ const OBJECT_PREFIX: [u8; 4] = [1, 0, 0, 0];
 /// The releases the record forms are known for (rvt-rs's), of which 2023 to 2026 are checked here on sample files.
 pub const RELEASES: std::ops::RangeInclusive<u32> = 2015..=2027;
 
+/// The releases a family document is read of; a phase widens it for families only.
+pub(crate) const FAMILY_RELEASES: std::ops::RangeInclusive<u32> = 2015..=2027;
+
 /// One element: its ElementId, its `BuiltInCategory`, its class (the tag in the file's schema) and whether it is a placed
 /// instance. An element seen in several records is one element, placed if any of its records is.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -713,12 +716,17 @@ impl crate::Revit {
 
     /// [`Revit::inventory`], and the records of the categories `keep` says yes to.
     pub(crate) fn survey(&mut self, keep: &dyn Fn(i64) -> bool) -> Result<Survey> {
+        self.survey_in(keep, &RELEASES)
+    }
+
+    /// [`Revit::survey`] of a file whose release is one of `releases`.
+    pub(crate) fn survey_in(&mut self, keep: &dyn Fn(i64) -> bool, releases: &std::ops::RangeInclusive<u32>) -> Result<Survey> {
         let release = self.basic_file_info()?.release;
-        if !RELEASES.contains(&release) {
+        if !releases.contains(&release) {
             return Err(Error::Format(format!(
                 "Revit {release}: this reader knows the element records of releases {} to {} and does not guess at others",
-                RELEASES.start(),
-                RELEASES.end()
+                releases.start(),
+                releases.end()
             )));
         }
         let schema = self.schema()?;

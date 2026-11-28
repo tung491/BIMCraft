@@ -25,13 +25,35 @@ use crate::{BimApp, Status};
 /// Reads a Revit project into a model, or says why not. It runs on a thread of its own, and may take minutes on a big file.
 pub type Importer = Arc<dyn Fn(&Path) -> Result<Imported, String> + Send + Sync>;
 
+/// The commands that load a family read into a project that has these materials and families: the name it is loaded
+/// under, then each command in order, `family` last.
+pub type FamilyCommands =
+    Box<dyn Fn(&dyn Fn(&str) -> bool, &dyn Fn(&str) -> bool) -> (String, Vec<(&'static str, serde_json::Value)>) + Send>;
+
+/// A family read from a Revit family file.
+pub struct LoadedFamily {
+    pub name: String,
+    pub category: String,
+    pub schema: String,
+    pub notes: Vec<String>,
+    pub commands: FamilyCommands,
+}
+
+/// Reads a Revit family file, or says why not. It runs on a thread of its own.
+pub type FamilyImporter = Arc<dyn Fn(&Path) -> Result<LoadedFamily, String> + Send + Sync>;
+
+/// Whether `path` names a Revit family: its extension is `rfa`.
+pub fn is_revit_family(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("rfa"))
+}
+
 /// The extensions File > Open offers: a project's every name (`.bimcraft` and `.revcraft` are from before the short ones), `.ifc`,
 /// and `.rvt` only with a reader.
 pub fn open_extensions(revit: bool) -> Vec<&'static str> {
     let mut extensions = bimcraft_core::files::PROJECTS.to_vec();
     extensions.push("ifc");
     if revit {
-        extensions.push("rvt");
+        extensions.extend(["rvt", "rfa"]);
     }
     extensions
 }
@@ -41,10 +63,16 @@ pub fn is_revit(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("rvt"))
 }
 
+/// What a reader brings back: a project, which replaces the open one, or a family, which is loaded into it.
+pub(crate) enum Answer {
+    Project(Box<Imported>),
+    Family(LoadedFamily),
+}
+
 /// An import under way: the file it reads, and where its answer comes from.
 pub(crate) struct Job {
     file: String,
-    answer: Receiver<Result<Imported, String>>,
+    answer: Receiver<Result<Answer, String>>,
 }
 
 /// What a Revit import said about itself, kept for the window to show until another project replaces it: what came in by
@@ -140,14 +168,33 @@ impl BimApp {
             self.status = Status { text: tf(template, &[&file]), error: true };
             return false;
         };
+        self.start_revit_job(path, move |path| reader(path).map(|imported| Answer::Project(Box::new(imported))))
+    }
+
+    /// Starts reading a Revit family file on a thread of its own, as [`open_revit`](Self::open_revit) does a project: the
+    /// family is loaded into the open project later, by [`poll_revit`](Self::poll_revit), and only if it comes through.
+    pub(crate) fn open_revit_family(&mut self, path: &Path) -> bool {
+        let Some(reader) = self.revit_family.clone() else {
+            let template = msg!(
+                "{}: this build of BIMCraft was made without Revit support (`--no-default-features`); build with the default `rvt` feature to read Revit files"
+            );
+            self.status = Status { text: tf(template, &[&file_name(path)]), error: true };
+            return false;
+        };
+        self.start_revit_job(path, move |path| reader(path).map(Answer::Family))
+    }
+
+    /// Runs `read` on `path` on a thread of its own, when no file is being read already. Whether it started.
+    fn start_revit_job(&mut self, path: &Path, read: impl FnOnce(&Path) -> Result<Answer, String> + Send + 'static) -> bool {
         if self.revit_job.is_some() {
             return false;
         }
+        let file = file_name(path);
         let (send, answer) = channel();
         let path = path.to_path_buf();
         // The reader is hostile-input code: whatever it does, the window gets an answer.
         let spawned = std::thread::Builder::new().name("revit-import".into()).spawn(move || {
-            let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reader(&path))).unwrap_or_else(|p| Err(stopped(&*p)));
+            let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(&path))).unwrap_or_else(|p| Err(stopped(&*p)));
             let _ = send.send(read);
         });
         if let Err(e) = spawned {
@@ -171,7 +218,8 @@ impl BimApp {
         };
         let Some(Job { file, .. }) = self.revit_job.take() else { return };
         match answer {
-            Ok(imported) => self.install_revit(&file, imported),
+            Ok(Answer::Project(imported)) => self.install_revit(&file, *imported),
+            Ok(Answer::Family(family)) => self.install_revit_family(&file, family),
             Err(e) => self.status = Status { text: tf("Couldn't open {}: {}", &[&file, &e]), error: true },
         }
     }
@@ -204,6 +252,32 @@ impl BimApp {
         self.revit_report = Some(report);
         let count = if elements == 1 { t("1 element").to_string() } else { tf("{} elements", &[&elements.to_string()]) };
         self.status = Status { text: tf("Opened from {}: {}, {} left out.", &[&schema, &count, &left.to_string()]), error: false };
+    }
+
+    /// A Revit family that came in is loaded into the open project, as one undo step: the materials its forms name that
+    /// the project lacks, then the family, under a name the project has no family of. Nothing in the project is replaced.
+    fn install_revit_family(&mut self, file: &str, loaded: LoadedFamily) {
+        let model = &self.session.model;
+        let (name, commands) = (loaded.commands)(&|m: &str| model.materials.contains_key(m), &|f: &str| model.families.contains_key(f));
+        // A read that names no family to load (a name it could not make fresh) loads nothing, and says so.
+        if !commands.iter().any(|(c, _)| *c == "family") {
+            let why = t("the file gave no family to load");
+            self.status = Status { text: tf("Couldn't open {}: {}", &[file, why]), error: true };
+            return;
+        }
+        if let Err(e) = self.exec_batch(t("Load Family"), &commands) {
+            self.status = Status { text: tf("Couldn't open {}: {}", &[file, &e]), error: true };
+            return;
+        }
+        self.revit_report = Some(Report {
+            file: file.to_string(),
+            schema: loaded.schema,
+            counts: vec![(loaded.category, 1)],
+            open: !loaded.notes.is_empty(),
+            notes: loaded.notes,
+            copied: false,
+        });
+        self.status = Status { text: tf("Loaded the family {} from {}.", &[&name, file]), error: false };
     }
 
     /// The box over the window while a Revit file is read: nothing under it can be touched, because the project that comes in

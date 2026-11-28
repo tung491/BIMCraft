@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::f64::consts::PI;
 
 use crate::graphics::{self, Layouts};
-use crate::project_fixture::{Objects, Project, V, box_tree, graphics_block, instance_tree, p3, root, tree_bytes};
+use crate::project_fixture::{Objects, Project, V, box_tree, graphics_block, instance_tree, p3, root, root_without_tight, tree_bytes};
 use crate::schema::Schema;
 use crate::shapes::{Curve, End, Node, Patch, Shape, Surface, along, chain, split, triangles};
 
@@ -718,4 +718,92 @@ fn a_symbol_nesting_one_that_is_not_read_or_that_nests_it_again_has_no_shape() {
     let shapes = nested(vec![(600, instance_tree(600, 500, square, [1e300; 3], far)), (500, box_tree(500, [1.0; 3], None))]);
     let why = shapes[&600].clone().unwrap_err();
     assert!(why.contains("usable"), "{why}");
+}
+
+#[test]
+fn roots_are_found_in_the_layout_before_2024() {
+    let s = schema();
+    let l = Layouts::of(&s).unwrap();
+    let mut bytes = vec![0u8; 32];
+    bytes.extend(923940u32.to_le_bytes());
+    bytes.extend([0xAA; 8]);
+    bytes.extend(l.element.to_le_bytes());
+    bytes.extend(923940u32.to_le_bytes());
+    bytes.extend([0u8; 64]);
+    // The tag is at 44: the tree starts after it.
+    assert_eq!(graphics::roots(&bytes, &l, &BTreeSet::from([923940])), vec![(923940, 46)]);
+}
+
+#[test]
+fn a_partition_is_read_by_one_rule_only() {
+    let s = schema();
+    let l = Layouts::of(&s).unwrap();
+    let (mut bytes, mut want) = (Vec::new(), Vec::new());
+    for id in [7001u32, 7002] {
+        bytes.extend(u64::from(id).to_le_bytes());
+        bytes.extend([0xAA; 8]);
+        want.push((id, bytes.len() + 2));
+        bytes.extend(l.element.to_le_bytes());
+        bytes.extend([0u8; 8]);
+        bytes.extend(id.to_le_bytes());
+        bytes.extend([0u8; 64]);
+    }
+    bytes.extend([0u8; 32]);
+    bytes.extend(7003u32.to_le_bytes());
+    bytes.extend([0xAA; 8]);
+    bytes.extend(l.element.to_le_bytes());
+    bytes.extend(7003u32.to_le_bytes());
+    bytes.extend([0u8; 64]);
+    let found = graphics::roots(&bytes, &l, &BTreeSet::from([7001, 7002, 7003]));
+    assert_eq!(found, want);
+}
+
+#[test]
+fn a_tree_with_no_tight_box_reads_against_its_whole_box() {
+    // As measured on 2015 and 2017: the root's class has no box round its solids, so the box round all it draws checks them.
+    let s = Schema::parse(&Project::schema_bytes_with(false));
+    let l = Layouts::of(&s).unwrap();
+    let mut tree = box_tree(500, [2.0, 3.0, 4.0], None);
+    tree.insert(2, root_without_tight(500, vec![V::Own(3, "Geometry")], [0.0, 0.0, 0.0, 2.0, 3.0, 4.0]));
+    let bytes = tree_bytes(&tree);
+    let shape = graphics::read(&bytes, 0, &l).and_then(|t| crate::shapes::shape(&t, &l));
+    assert_eq!(shape.map(|s| s.triangles.len()), Ok(12));
+}
+
+#[test]
+fn a_tight_box_that_does_not_read_is_refused() {
+    // The schema has the box round the solids, and the tree stops short of it.
+    let s = schema();
+    let l = Layouts::of(&s).unwrap();
+    let mut tree = box_tree(500, [2.0, 3.0, 4.0], None);
+    tree.insert(2, root_without_tight(500, vec![V::Own(3, "Geometry")], [0.0, 0.0, 0.0, 2.0, 3.0, 4.0]));
+    let bytes = tree_bytes(&tree);
+    assert!(graphics::read(&bytes, 0, &l).and_then(|t| crate::shapes::shape(&t, &l)).is_err());
+}
+
+/// The family samples of Revit 2015 and later: each one's graphics trees are found, by whichever layout its partitions
+/// are in. Prints, per sample, the roots found, how many of them read as a tree, and whether the schema's root has a box
+/// round its solids. Skips when `BIMCRAFT_RFA_SAMPLES` is unset.
+#[test]
+fn trees_of_family_files_before_2024_are_found() {
+    for path in super::rfa_samples() {
+        let Some(release) = super::release_of(&path).filter(|r| *r >= 2015) else { continue };
+        let id = super::sample_id(&path);
+        let mut r = crate::Revit::open(&path, crate::Limits::default()).unwrap_or_else(|e| panic!("{id}: {e}"));
+        let s = r.schema().unwrap_or_else(|e| panic!("{id}: {e}"));
+        let l = Layouts::of(&s).unwrap_or_else(|| panic!("{id}: no GElement"));
+        let ids: BTreeSet<u32> = r.element_ids().unwrap_or_else(|e| panic!("{id}: {e}")).into_iter().collect();
+        let names: Vec<String> = r.stream_names().into_iter().filter(|n| n.starts_with("Partitions/")).map(String::from).collect();
+        let (mut found, mut read) = (0, 0);
+        for name in names {
+            let bytes = r.inflate_all(&name).unwrap_or_else(|e| panic!("{id}: {e}")).bytes;
+            for (_, at) in graphics::roots(&bytes, &l, &ids) {
+                found += 1;
+                read += usize::from(graphics::read(&bytes, at, &l).is_ok());
+            }
+        }
+        let tight = l.has(l.element, "m_tightbBox");
+        println!("{id} release {release}: {found} roots, {read} read, tight box {tight}");
+        assert!(found > 0, "{id}: no graphics tree found");
+    }
 }

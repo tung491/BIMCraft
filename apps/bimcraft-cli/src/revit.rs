@@ -10,6 +10,14 @@ pub fn is_revit(path: &str) -> bool {
     matches!(ext.as_str(), "rvt" | "rfa" | "rte" | "rft")
 }
 
+/// Whether a path names a Revit family (`.rfa`, in any case): one is loaded into the project, never opened as one.
+pub fn is_revit_family(path: &str) -> bool {
+    std::path::Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("rfa"))
+}
+
+/// The commands that load a family into a project, in order, and the name it is loaded under.
+pub type Commands = (String, Vec<(&'static str, Value)>);
+
 #[cfg(not(feature = "rvt"))]
 const WITHOUT: &str = "this build of bimcraft-cli was made without Revit support (`--no-default-features`); build with the default `rvt` feature to read Revit files";
 
@@ -26,6 +34,83 @@ pub fn info_with_options(path: &str, _include_detail: bool) -> Result<Value, Str
 #[cfg(not(feature = "rvt"))]
 pub fn open(_: &mut Session, path: &str) -> Result<Value, String> {
     Err(format!("{path}: {WITHOUT}"))
+}
+
+#[cfg(not(feature = "rvt"))]
+pub fn load_family(_: &mut Session, path: &str) -> Result<Value, String> {
+    Err(format!("{path}: {WITHOUT}"))
+}
+
+#[cfg(not(feature = "rvt"))]
+pub fn family_commands(path: &str, _: &dyn Fn(&str) -> bool, _: &dyn Fn(&str) -> bool) -> Result<(Commands, Value), String> {
+    Err(format!("{path}: {WITHOUT}"))
+}
+
+/// Reads a Revit family file, its stem the name where the file gives none; the reader's panic is an error.
+#[cfg(feature = "rvt")]
+fn read_family(path: &str) -> Result<bimcraft_rvt::ImportedFamily, String> {
+    let file = std::path::Path::new(path);
+    let stem = file.file_stem().map_or_else(|| "Family".into(), |s| s.to_string_lossy().into_owned());
+    match std::panic::catch_unwind(|| bimcraft_rvt::import_family_path(file, &stem)) {
+        Ok(read) => read.map_err(|e| format!("{path}: {e}")),
+        Err(_) => Err(format!("{path}: the family could not be read (the reader stopped)")),
+    }
+}
+
+/// The commands that load the family of the file at `path` into a project that has the materials and families the two tests
+/// say it has, and the reply that says what came in. `from_file` names the reply's fields that hold text read from the file.
+#[cfg(feature = "rvt")]
+pub fn family_commands(
+    path: &str,
+    has_material: &dyn Fn(&str) -> bool,
+    has_family: &dyn Fn(&str) -> bool,
+) -> Result<(Commands, Value), String> {
+    use serde_json::json;
+
+    let f = read_family(path)?;
+    let (name, commands) = f.commands(has_material, has_family);
+    if !commands.iter().any(|(c, _)| *c == "family") {
+        return Err(format!("{path}: no name is free for the family {name:?}: rename the families of that name first"));
+    }
+    let reply = json!({
+        "path": path,
+        "family": name,
+        "category": f.category,
+        "format": f.schema,
+        "forms": f.family.forms.len(),
+        "triangles": f.family.forms.iter().map(|form| form.mesh.len()).sum::<usize>(),
+        "skipped": f.skipped,
+        "from_file": ["family", "category", "skipped", "materials_added"],
+    });
+    Ok(((name, commands), reply))
+}
+
+/// The materials a list of commands adds, in order.
+#[cfg(feature = "rvt")]
+fn materials_added(commands: &[(&'static str, Value)]) -> Vec<Value> {
+    commands.iter().filter(|(c, _)| *c == "material").map(|(_, p)| p["name"].clone()).collect()
+}
+
+/// Loads the family of a Revit family file into the session's project as one undo step, never replacing the project or a family
+/// in it: the materials its forms name that the project lacks, then the family under a name the project has no family of.
+#[cfg(feature = "rvt")]
+pub fn load_family(s: &mut Session, path: &str) -> Result<Value, String> {
+    let model = std::sync::Arc::clone(&s.model);
+    let ((_, commands), mut reply) = family_commands(path, &|m| model.materials.contains_key(m), &|n| model.families.contains_key(n))?;
+    drop(model);
+    s.transaction("Load Family", |s| {
+        for (command, params) in &commands {
+            let said = s.execute(command, params)?;
+            // A name taken after it was found free loads nothing (`overwrite: no`): say so, and take the materials back.
+            if *command == "family" && said["overwritten"] == serde_json::json!(false) {
+                return Err("a family of its name came in meanwhile, so nothing was loaded".to_string());
+            }
+        }
+        Ok(())
+    })
+    .map_err(|e| format!("{path}: {e}"))?;
+    reply["materials_added"] = Value::Array(materials_added(&commands));
+    Ok(reply)
 }
 
 /// Imports a Revit project as the session's project, the way `open` imports an IFC file: a new project (saving it asks where).
@@ -178,5 +263,50 @@ pub mod tests {
         let path = dir.join(name);
         std::fs::write(&path, p.file()).unwrap();
         path.to_string_lossy().into_owned()
+    }
+
+    /// A Revit family on disk, `<name>.rfa` in a folder of its own: the synthetic family of a box titled Box, drawn in Zinc.
+    pub fn family_file(name: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("bimcraft-cli-rfa-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{name}.rfa"));
+        let file = bimcraft_rvt::project_fixture::family_file_in(Some("Box"), Some(("Zinc", [120, 130, 140], 0.0)));
+        std::fs::write(&path, file.file()).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn a_family_file_loads_into_the_current_project() {
+        let mut s = bimcraft_core::engine::Session::new();
+        super::open(&mut s, &house("h.rvt")).unwrap();
+        let (count, name, materials) = (s.model.elements.len(), s.model.name.clone(), s.model.materials.len());
+        let reply = super::load_family(&mut s, &family_file("box")).unwrap();
+        assert_eq!((s.model.elements.len(), s.model.name.clone()), (count, name), "the project stays the one that was open");
+        assert!(s.model.families.contains_key("Box"), "{reply}");
+        assert_eq!((reply["family"].clone(), reply["materials_added"].clone()), (serde_json::json!("Box"), serde_json::json!(["Zinc"])));
+        assert!(s.model.materials.contains_key("Zinc"));
+        s.execute("undo", &serde_json::json!({})).unwrap();
+        assert!(!s.model.families.contains_key("Box"));
+        assert_eq!(s.model.materials.len(), materials, "and every material the load added");
+    }
+
+    #[test]
+    fn a_second_load_takes_a_fresh_name() {
+        let mut s = bimcraft_core::engine::Session::new();
+        let file = family_file("twice");
+        super::load_family(&mut s, &file).unwrap();
+        let reply = super::load_family(&mut s, &file).unwrap();
+        assert!(s.model.families.contains_key("Box") && s.model.families.contains_key("Box (2)"));
+        assert_eq!(reply["family"], "Box (2)");
+    }
+
+    #[test]
+    fn a_damaged_family_file_is_refused_without_a_panic() {
+        let dir = std::env::temp_dir().join(format!("bimcraft-cli-rfa-{}-zeros", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("x.rfa");
+        std::fs::write(&path, [0u8; 64]).unwrap();
+        let mut s = bimcraft_core::engine::Session::new();
+        assert!(super::load_family(&mut s, &path.to_string_lossy()).is_err());
     }
 }

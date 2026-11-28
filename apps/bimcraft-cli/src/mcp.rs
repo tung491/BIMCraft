@@ -191,7 +191,7 @@ fn core_tools() -> Value {
          "inputSchema": {"type": "object", "properties": {"view": {"type": ["string", "integer"]}, "family": {"type": "string"}, "type": {"type": "string"}, "mode": {"type": "string", "enum": ["3d", "plan", "elevation"]}, "wall_thickness": {"type": "number"}, "ceiling": {"type": "boolean"}, "width": {"type": "integer"}, "height": {"type": "integer"}, "azimuth": {"type": "number"}, "elevation": {"type": "number"}, "path": {"type": "string"}}}},
         {"name": "new_model", "description": "Start an empty project with Level 1 and Level 2.",
          "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}}}},
-        {"name": "open", "description": "Open a .bimc project (or an earlier .bimcraft one; a .bimt template opens as a new project with no file, so save needs a path), import a Revit .rvt file (read directly, no Revit needed: its levels, walls, floors, ceilings, doors and windows, columns, rooms and flat roofs come in, and the reply lists what was left out and why), or import an .ifc file (IFC2x3 or IFC4, from Revit or any BIM tool): its storeys, straight and curved walls with their doors and windows, floors (level or sloped) and ceilings, with their holes, rooms, columns, grids, stairs and ramps of straight runs with landings, railings, shafts and roofs (flat, sloping all round over any footprint with gable ends, courtyards and openings, or one profile swept across) come in measured from their geometry; the reply lists what was left out and why.",
+        {"name": "open", "description": "Open a .bimc project (or an earlier .bimcraft one; a .bimt template opens as a new project with no file, so save needs a path), import a Revit .rvt file (read directly, no Revit needed: its levels, walls, floors, ceilings, doors and windows, columns, rooms and flat roofs come in, and the reply lists what was left out and why), load a Revit family .rfa into the open project as a family (it replaces nothing: a family of its name already there gets a fresh name beside it, `Box (2)`), or import an .ifc file (IFC2x3 or IFC4, from Revit or any BIM tool): its storeys, straight and curved walls with their doors and windows, floors (level or sloped) and ceilings, with their holes, rooms, columns, grids, stairs and ramps of straight runs with landings, railings, shafts and roofs (flat, sloping all round over any footprint with gable ends, courtyards and openings, or one profile swept across) come in measured from their geometry; the reply lists what was left out and why.",
          "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}},
         {"name": "save", "description": "Save to .bimc (the project; .bimt a template, the project keeping its own file), or export by extension: .ifc (IFC4 for other BIM tools), .glb (the default 3D view's scene as glTF 2.0, for Blender and viewers: metres, y up, a node for each element named by its id), .svg or .png (the lowest level's plan), .pdf (every sheet, a page each).",
          "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}}}}
@@ -216,7 +216,13 @@ impl Server {
     /// Opens `path` as the server's own project (before it answers: `bimcraft-cli mcp FILE`), a Revit file as `open` imports one.
     pub fn open(&mut self, path: &str) -> Result<Value, String> {
         let s = self.backend.own()?;
-        if crate::revit::is_revit(path) { crate::revit::open(s, path) } else { s.execute("open", &json!({ "path": path })) }
+        if crate::revit::is_revit_family(path) {
+            crate::revit::load_family(s, path)
+        } else if crate::revit::is_revit(path) {
+            crate::revit::open(s, path)
+        } else {
+            s.execute("open", &json!({ "path": path }))
+        }
     }
 
     /// From now on the agent may only read the project: its own session is read-only, or each request asks the window to be.
@@ -389,6 +395,9 @@ impl Server {
             "query_elements" => b.execute("elements", &args),
             "schedule" => b.execute("schedule", &args),
             "new_model" => b.own().and_then(|s| s.execute("new", &args)),
+            "open" if args["path"].as_str().is_some_and(crate::revit::is_revit_family) => {
+                load_family(b, args["path"].as_str().unwrap_or_default())
+            }
             "open" if args["path"].as_str().is_some_and(crate::revit::is_revit) => {
                 b.own().and_then(|s| crate::revit::open(s, args["path"].as_str().unwrap_or_default()))
             }
@@ -438,6 +447,64 @@ impl Server {
             Err(e) => tool_error(&e),
         })
     }
+}
+
+/// Loads the family of a Revit family file into the project the backend works on: in the server's own session as one undo step;
+/// in a window, as the commands that load it, each through the window's own permissions. The window's project is asked first for
+/// the materials and families it has, so no material of the user's is changed and no family replaced.
+fn load_family(b: &mut Backend, path: &str) -> Result<Value, String> {
+    if let Backend::Own(s) = b {
+        return crate::revit::load_family(s, path);
+    }
+    let held = b.execute("inspect", &json!({}))?;
+    let (Some(materials), Some(families)) = (held["materials"].as_object(), held["families"].as_object()) else {
+        return Err("the window did not list the materials and families its project has, so no family is loaded into it".into());
+    };
+    let limit = bridge::MAX_LINE - (1 << 20);
+    load_into_window(b, path, &|m| materials.contains_key(m), &|n| families.contains_key(n), limit)
+}
+
+/// The commands that load the family of `path` into a window's project that has the materials and families the two tests
+/// say, sent in turn: nothing is sent when the family's request would pass `limit` bytes, and a refusal says which materials
+/// were added before it.
+fn load_into_window(
+    b: &mut Backend,
+    path: &str,
+    has_material: &dyn Fn(&str) -> bool,
+    has_family: &dyn Fn(&str) -> bool,
+    limit: usize,
+) -> Result<Value, String> {
+    let ((name, commands), mut reply) = crate::revit::family_commands(path, has_material, has_family)?;
+    for (_, params) in commands.iter().filter(|(c, _)| *c == "family") {
+        let size = serde_json::to_string(params).map_or(usize::MAX, |t| t.len());
+        if size > limit {
+            return Err(format!(
+                "this family is too large to send to the window ({} MiB, the limit is {}): load it in the window with File > Open",
+                size >> 20,
+                limit >> 20
+            ));
+        }
+    }
+    let mut added: Vec<Value> = Vec::new();
+    let refused = |why: String, added: &[Value]| {
+        if added.is_empty() {
+            return why;
+        }
+        let names: Vec<&str> = added.iter().filter_map(Value::as_str).collect();
+        format!("{why} (materials added before the refusal: {})", names.join(", "))
+    };
+    for (command, params) in &commands {
+        let said = b.execute(command, params).map_err(|e| refused(e, &added))?;
+        if *command == "family" && said["overwritten"] == json!(false) {
+            let why = format!("the window's project gained a family named {name:?} meanwhile, so nothing was loaded: open the file again");
+            return Err(refused(why, &added));
+        }
+        if *command == "material" {
+            added.push(params["name"].clone());
+        }
+    }
+    reply["materials_added"] = Value::Array(added);
+    Ok(reply)
 }
 
 #[cfg(test)]
@@ -939,5 +1006,71 @@ def main(count: Annotated[int, bc.Range(1, 20)], length: bc.Length = 4000):
         s.serve(input.as_bytes(), &mut out).unwrap();
         let lines: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         assert_eq!(lines.iter().map(|l| l["id"].as_u64()).collect::<Vec<_>>(), [Some(1), Some(2)]);
+    }
+
+    #[cfg(feature = "rvt")]
+    #[test]
+    fn an_rfa_opens_through_a_window_as_commands() {
+        let entry = crate::window::tests::stand_in(usize::MAX);
+        let mut s = Server::attached(Window::connect_to(&entry).unwrap());
+        let file = crate::revit::tests::family_file("window");
+        let before = tool(&mut s, "inspect_model", json!({}))["counts"].clone();
+        let reply = tool(&mut s, "open", json!({ "path": file }));
+        assert_eq!((reply["family"].clone(), reply["materials_added"].clone()), (json!("Box"), json!(["Zinc"])), "{reply}");
+        let reply = tool(&mut s, "open", json!({ "path": file }));
+        assert_eq!(reply["family"], "Box (2)", "a family of its name is never replaced: {reply}");
+        assert_eq!(reply["materials_added"], json!([]), "a material the window has is never sent again");
+        let m = tool(&mut s, "inspect_model", json!({}));
+        assert!(m["families"]["Box"].is_object() && m["families"]["Box (2)"].is_object(), "{m}");
+        assert_eq!(m["counts"], before, "the window's project is the one it had");
+    }
+
+    #[cfg(feature = "rvt")]
+    #[test]
+    fn a_window_that_lets_agents_only_read_refuses_a_family_and_says_so() {
+        let entry = crate::window::tests::stand_in_with(usize::MAX, bridge::Access::Read);
+        let mut s = Server::attached(Window::connect_to(&entry).unwrap());
+        let file = crate::revit::tests::family_file("read-only");
+        let r = call(&mut s, 3, "tools/call", json!({"name": "open", "arguments": {"path": file}}));
+        assert_eq!(r["result"]["isError"], true, "{r}");
+        assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains(bridge::LET_EDIT), "the window's words: {r}");
+        let m = tool(&mut s, "inspect_model", json!({}));
+        assert!(m["families"]["Box"].is_null() && m["materials"]["Zinc"].is_null(), "nothing came in");
+    }
+
+    #[cfg(feature = "rvt")]
+    #[test]
+    fn a_family_the_window_gained_meanwhile_is_kept_and_the_load_says_nothing_came_in() {
+        let entry = crate::window::tests::stand_in(usize::MAX);
+        let mut s = Server::attached(Window::connect_to(&entry).unwrap());
+        let file = crate::revit::tests::family_file("race");
+        tool(&mut s, "open", json!({ "path": file }));
+        let before = tool(&mut s, "inspect_model", json!({}))["families"]["Box"].clone();
+        // Listed before the user made one of its name: the name looked free.
+        let e = load_into_window(&mut s.backend, &file, &|_| true, &|_| false, usize::MAX).unwrap_err();
+        assert!(e.contains("gained a family named \"Box\""), "{e}");
+        assert_eq!(tool(&mut s, "inspect_model", json!({}))["families"]["Box"], before, "the window's own family is kept");
+    }
+
+    #[cfg(feature = "rvt")]
+    #[test]
+    fn a_family_too_large_for_the_window_sends_nothing() {
+        let entry = crate::window::tests::stand_in(usize::MAX);
+        let mut s = Server::attached(Window::connect_to(&entry).unwrap());
+        let file = crate::revit::tests::family_file("large");
+        let e = load_into_window(&mut s.backend, &file, &|_| false, &|_| false, 100).unwrap_err();
+        assert!(e.contains("too large"), "{e}");
+        let m = tool(&mut s, "inspect_model", json!({}));
+        assert!(m["materials"]["Zinc"].is_null() && m["families"]["Box"].is_null(), "no material was sent before it");
+    }
+
+    #[cfg(feature = "rvt")]
+    #[test]
+    fn an_rfa_opened_on_the_servers_own_project_is_loaded_into_it() {
+        let mut s = Server::new();
+        tool(&mut s, "execute", json!({"command": "wall", "params": {"points": [[0, 0], [3000, 0]]}}));
+        let reply = tool(&mut s, "open", json!({ "path": crate::revit::tests::family_file("own") }));
+        assert_eq!(reply["family"], "Box", "{reply}");
+        assert_eq!(tool(&mut s, "inspect_model", json!({}))["counts"]["wall"], 1, "the project stays");
     }
 }

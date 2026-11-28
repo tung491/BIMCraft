@@ -23,6 +23,7 @@ const USAGE: &str = "USAGE:
       .bimc (the project; .bimt a template, which open starts a new project from), .ifc (IFC4), .glb (the 3D view's scene as glTF), .svg or .png (the lowest level's plan).
       Scripts may name a line `@name = ID {json}`; later values use `@name`, `$last`, `$-2` or a field such as `@walls.ids.0`.
       --highrise builds an original 20-storey performance sample (about 10,000 elements).
+  bimcraft-cli run project.bimc family.rfa   # a Revit family, loaded into the project
   bimcraft-cli info FILE         levels, element counts, types and warnings of a project or an IFC file; of a Revit .rvt or
                                  .rfa file, its release, last save, levels and element counts by category
   bimcraft-cli convert IN OUT    a project, an IFC file or a Revit .rvt file to .ifc, .glb, .svg, .png or .bimc
@@ -96,6 +97,7 @@ fn cli(args: &[String], out: &mut impl Write) -> Result<(), String> {
                     }
                     "--save" => vec![s.execute("save", &json!({ "path": value()? }))?],
                     flag if flag.starts_with("--") => return Err(format!("unknown option `{flag}`\n\n{USAGE}")),
+                    file if revit::is_revit_family(file) => vec![revit::load_family(&mut s, file)?],
                     file if revit::is_revit(file) => vec![revit::open(&mut s, file)?],
                     file => vec![s.execute("open", &json!({ "path": file }))?],
                 };
@@ -115,6 +117,12 @@ fn cli(args: &[String], out: &mut impl Write) -> Result<(), String> {
             print_pretty(out, &s.execute("inspect", &json!({}))?)
         }
         [cmd, from, to] if cmd == "convert" => {
+            if revit::is_revit_family(from) {
+                return Err(
+                    "a Revit family is loaded into a project, not converted: bimcraft-cli run project.bimc family.rfa --save out.bimc"
+                        .into(),
+                );
+            }
             if revit::is_revit(from) {
                 revit::open(&mut s, from)?;
             } else {

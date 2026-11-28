@@ -100,7 +100,11 @@ impl Revit {
             .map_err(|e| Error::Damaged(format!("the Compound File container is damaged: {e}")))?;
         let streams = list(&file, &limits)?;
         let revit = Self { file, streams, limits };
-        if revit.stream_len(BASIC_FILE_INFO).is_none() {
+        // Some Revit 2012 and older files have no `BasicFileInfo` but Revit's other streams: they open, naming no release.
+        let revits_own = revit.stream_len("Formats/Latest").is_some()
+            && revit.stream_len("Global/ElemTable").is_some()
+            && revit.streams.iter().any(|(n, _)| n.starts_with("Partitions/"));
+        if revit.stream_len(BASIC_FILE_INFO).is_none() && !revits_own {
             return Err(Error::NotRevit(format!(
                 "this is a Compound File but not a Revit one: it has no {BASIC_FILE_INFO} stream (its streams: {})",
                 revit.streams.iter().take(8).map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")

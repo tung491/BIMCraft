@@ -1296,6 +1296,8 @@ pub struct BimApp {
     /// The reader of Revit files, which the desktop app attaches (`bimcraft-rvt` is Apache-2.0 only, so this crate never depends on
     /// it): a window starts without one, so it offers no `.rvt` and a test never reads a real one.
     pub revit: Option<revit::Importer>,
+    /// Reads Revit family files (`.rfa`) into the open project; attached as [`revit`](Self::revit) is.
+    pub revit_family: Option<revit::FamilyImporter>,
     /// The control port, when the window was started with one or Settings opened it: agents work on this project through it.
     control: Option<control::Control>,
     /// File > Settings > Agents: whether the window opens the port, on which, and whether agents may edit or only read.
@@ -2219,6 +2221,7 @@ impl BimApp {
             assistant: assistant::State::default(),
             space_mouse: None,
             revit: None,
+            revit_family: None,
             control: None,
             agents: control::Agents::default(),
             cowork: None,
@@ -4505,6 +4508,9 @@ impl BimApp {
 
     /// Open a project, or import an IFC file and say what came in and what was left out.
     pub(crate) fn open_path(&mut self, path: &Path) -> bool {
+        if revit::is_revit_family(path) {
+            return self.open_revit_family(path);
+        }
         if revit::is_revit(path) {
             return self.open_revit(path);
         }
@@ -4623,6 +4629,7 @@ impl BimApp {
         (fresh.settings_path, fresh.settings_kept) = (self.settings_path.take(), self.settings_kept.take());
         fresh.window = std::mem::take(&mut self.window);
         (fresh.updates, fresh.revit) = (self.updates.take(), self.revit.take());
+        fresh.revit_family = self.revit_family.take();
         // The assistant's network and the user's choices are the window's, not the project's: its conversation ends with the project.
         fresh.assistant = std::mem::take(&mut self.assistant);
         fresh.assistant.project_replaced();
@@ -4683,7 +4690,7 @@ impl BimApp {
         {
             self.opens.clear();
             // A family replaces nothing, so there is nothing to ask about first.
-            if files::is_family(&path) {
+            if files::is_family(&path) || revit::is_revit_family(&path) {
                 self.open_path(&path);
             } else {
                 self.guard(Pending::OpenPath(path), ctx);

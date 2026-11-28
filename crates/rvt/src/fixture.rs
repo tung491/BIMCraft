@@ -102,6 +102,8 @@ pub struct Basic<'a> {
     pub odd: bool,
     /// Revit 2016 to 2018 wrote `Revit Build: Autodesk Revit 2016 (Build: ...)` where later releases write `Format:` and `Build:`.
     pub legacy: bool,
+    /// A `Revit Build` line's value written as given, in the legacy form's place (Revit 2012 and older wrote these).
+    pub revit_build: Option<&'a str>,
 }
 
 impl Default for Basic<'_> {
@@ -114,6 +116,7 @@ impl Default for Basic<'_> {
             path: "C:\\Users\\someone\\Documents\\house.rvt",
             odd: false,
             legacy: false,
+            revit_build: None,
         }
     }
 }
@@ -133,14 +136,17 @@ pub fn basic_file_info(b: &Basic) -> Vec<u8> {
     if b.odd {
         out.push(1);
     }
-    let build_line = if b.legacy {
+    let legacy = b.legacy || b.revit_build.is_some();
+    let build_line = if let Some(value) = b.revit_build {
+        format!("Revit Build: {value}")
+    } else if b.legacy {
         format!("Revit Build: Autodesk Revit {} (Build: {})", b.release, b.build.trim_end_matches("(x64)"))
     } else {
         format!("Format: {}", b.release)
     };
     let mut lines: Vec<Vec<u8>> =
         vec![wide("Worksharing: Not enabled"), wide(&format!("Username: {}", b.username)), wide("Central Model Path: "), wide(&build_line)];
-    if !b.legacy {
+    if !legacy {
         lines.push(wide(&format!("Build: {}", b.build)));
     }
     lines.push(wide(&format!("Last Save Path: {}", b.path)));
@@ -229,7 +235,13 @@ pub struct Class<'a> {
 /// A page-stripped `Formats/Latest` in the grammar the reader knows: a zero `u16`, then each class (counted name, base
 /// reference, version, field count, the fields, no GUIDs). Tags run from 12 in definition order, inline bases included.
 pub fn schema(classes: &[Class]) -> Vec<u8> {
-    fn class(out: &mut Vec<u8>, c: &Class, next_tag: &mut u16) {
+    schema_with(classes, true)
+}
+
+/// [`schema`], each class ending in a GUID count (0) as Revit 2015 and later write it, or with none as Revit 2012 and
+/// older do.
+pub fn schema_with(classes: &[Class], guid_counts: bool) -> Vec<u8> {
+    fn class(out: &mut Vec<u8>, c: &Class, next_tag: &mut u16, guid_counts: bool) {
         let tag = *next_tag;
         *next_tag += 1;
         out.extend_from_slice(&(c.name.len() as u16).to_le_bytes());
@@ -238,7 +250,7 @@ pub fn schema(classes: &[Class]) -> Vec<u8> {
             Some(base) => {
                 out.extend_from_slice(&(0x8000 | *next_tag).to_le_bytes());
                 out.extend_from_slice(&0u16.to_le_bytes());
-                class(out, base, next_tag);
+                class(out, base, next_tag, guid_counts);
             }
             None => out.extend_from_slice(&0u16.to_le_bytes()),
         }
@@ -250,13 +262,15 @@ pub fn schema(classes: &[Class]) -> Vec<u8> {
             out.extend_from_slice(field.as_bytes());
             out.extend_from_slice(&5u32.to_le_bytes());
         }
-        out.extend_from_slice(&0u32.to_le_bytes());
+        if guid_counts {
+            out.extend_from_slice(&0u32.to_le_bytes());
+        }
     }
     let mut out = Vec::new();
     let mut next_tag = 12;
     for c in classes {
         out.extend_from_slice(&0u16.to_le_bytes());
-        class(&mut out, c, &mut next_tag);
+        class(&mut out, c, &mut next_tag, guid_counts);
     }
     out.extend_from_slice(&0u16.to_le_bytes());
     out

@@ -181,6 +181,10 @@ pub struct Project {
     pub name_style: NameStyle,
     /// What the object styles say a category's material is (the category and the material's id): written once for each.
     pub category_materials: Vec<(i64, u32)>,
+    /// Streams written beside the project's own (a family's `PartAtom`): each name and its bytes.
+    pub extra_streams: Vec<(String, Vec<u8>)>,
+    /// Whether the schema's graphics root has a box round its solids (`m_tightbBox`).
+    pub tight_box: bool,
 }
 
 impl Project {
@@ -201,6 +205,8 @@ impl Project {
             saved_by: String::new(),
             name_style: NameStyle::default(),
             category_materials: Vec::new(),
+            extra_streams: Vec::new(),
+            tight_box: true,
         }
     }
 
@@ -313,10 +319,15 @@ impl Project {
     }
 
     pub fn schema_bytes() -> Vec<u8> {
+        Self::schema_bytes_with(true)
+    }
+
+    /// The schema, its graphics root's class with a box round its solids (`m_tightbBox`) or without, as the schemas of Revit 2015 and 2017 measured were (2021 has it; 2018 to 2020 not measured).
+    pub fn schema_bytes_with(tight: bool) -> Vec<u8> {
         let mut out = Self::element_classes();
         // The closing separator goes, and the graphics classes follow with theirs.
         out.truncate(out.len() - 2);
-        out.extend_from_slice(&graphics_classes());
+        out.extend_from_slice(&graphics_classes_with(tight));
         out.extend_from_slice(&0u16.to_le_bytes());
         out
     }
@@ -360,14 +371,17 @@ impl Project {
         let cut = |k: usize| all.len() * k / self.members.max(1);
         let chunks: Vec<&[u8]> = (0..self.members.max(1)).map(|k| &all[cut(k)..cut(k + 1)]).collect();
         let basic = fixture::basic_file_info(&Basic { release: self.release, username: &self.saved_by, ..Basic::default() });
-        fixture::container(&[
-            ("BasicFileInfo", &basic),
-            // Revit stores the large streams in pages (`fixture::paged`): the reader strips the page trailers of any stream of
-            // this size, so a fixture past one page, which the compressor's output size decides, must carry them too.
-            ("Formats/Latest", &fixture::paged(&fixture::gzip(&Self::schema_bytes()))),
-            ("Global/ElemTable", &fixture::paged(&fixture::global(&self.element_table()))),
-            ("Partitions/21", &fixture::paged(&fixture::partition(&chunks))),
-        ])
+        // Revit stores the large streams in pages (`fixture::paged`): the reader strips the page trailers of any stream of
+        // this size, so a fixture past one page, which the compressor's output size decides, must carry them too.
+        let (formats, table, partition) = (
+            fixture::paged(&fixture::gzip(&Self::schema_bytes_with(self.tight_box))),
+            fixture::paged(&fixture::global(&self.element_table())),
+            fixture::paged(&fixture::partition(&chunks)),
+        );
+        let mut streams: Vec<(&str, &[u8])> =
+            vec![("BasicFileInfo", &basic), ("Formats/Latest", &formats), ("Global/ElemTable", &table), ("Partitions/21", &partition)];
+        streams.extend(self.extra_streams.iter().map(|(name, bytes)| (name.as_str(), bytes.as_slice())));
+        fixture::container(&streams)
     }
 }
 
@@ -836,7 +850,8 @@ pub fn tag(name: &str) -> u16 {
     26 + GRAPHICS.iter().position(|n| *n == name).unwrap_or(GRAPHICS.len()) as u16
 }
 
-fn graphics_classes() -> Vec<u8> {
+/// The graphics classes, the root's with its box round its solids (`m_tightbBox`) or without.
+fn graphics_classes_with(tight: bool) -> Vec<u8> {
     let t = |n: &str| Some(tag(n));
     let three = Ty::fixed(7, 3);
     let two = Ty::fixed(7, 2);
@@ -852,6 +867,16 @@ fn graphics_classes() -> Vec<u8> {
     let list = Ty::object(0x51, None);
     let by = |n: &str| Ty::object(0, t(n));
     let class = |name, base: Option<&str>, fields| TypedClass { name, base: base.map(tag), fields };
+    let rep_fields: Vec<(&str, Ty)> = [
+        ("m_bBox", corners),
+        ("m_tightbBox", corners),
+        ("m_elementId", Ty::plain(11)),
+        ("m_gElemType", Ty::plain(4)),
+        ("m_flags", Ty::plain(5)),
+    ]
+    .into_iter()
+    .filter(|(name, _)| tight || *name != "m_tightbBox")
+    .collect();
     fixture::typed_classes(&[
         class("Identifier", None, &[("m_id64", Ty::plain(11))]),
         class("ElementId", None, &[("m_id", by("Identifier"))]),
@@ -862,17 +887,7 @@ fn graphics_classes() -> Vec<u8> {
         ),
         class("GNode", None, &[("m_GInfo", by("GInfo"))]),
         class("GGroup", Some("GNode"), &[("m_subNodes", list)]),
-        class(
-            "GRep",
-            Some("GGroup"),
-            &[
-                ("m_bBox", corners),
-                ("m_tightbBox", corners),
-                ("m_elementId", Ty::plain(11)),
-                ("m_gElemType", Ty::plain(4)),
-                ("m_flags", Ty::plain(5)),
-            ],
-        ),
+        class("GRep", Some("GGroup"), &rep_fields),
         class("GElement", Some("GRep"), &[]),
         class("GBRep", Some("GNode"), &[("m_pFaces", list)]),
         class("Geometry", Some("GBRep"), &[("m_flags", Ty::plain(4)), ("m_pEdges", list)]),
@@ -1053,6 +1068,12 @@ pub fn root(id: u32, nodes: Vec<V>, whole: [f64; 6], tight: [f64; 6]) -> (&'stat
     ("GElement", vec![ginfo(id), V::Counted(nodes), corners(whole), corners(tight), V::U64(id.into()), V::U32(3), V::U32(0)])
 }
 
+/// [`root`] in a schema whose root has no box round its solids (measured on 2015 and 2017): the same bytes less that box.
+pub fn root_without_tight(id: u32, nodes: Vec<V>, whole: [f64; 6]) -> (&'static str, Vec<V>) {
+    let corners = |b: [f64; 6]| V::Seq(vec![p3([b[0], b[1], b[2]]), p3([b[3], b[4], b[5]])]);
+    ("GElement", vec![ginfo(id), V::Counted(nodes), corners(whole), V::U64(id.into()), V::U32(3), V::U32(0)])
+}
+
 /// An edge of a box: its two ends, and the faces it bounds with its place in each one's loop.
 type Shared = ([f64; 3], [f64; 3], Vec<(usize, usize)>);
 
@@ -1148,4 +1169,38 @@ pub fn instance_tree(id: u32, symbol: u32, axes: [[f64; 3]; 3], origin: [f64; 3]
     objects.insert(2, root(id, vec![V::Own(3, "GInstance")], whole, whole));
     objects.insert(3, ("GInstance", vec![ginfo(0), info]));
     objects
+}
+
+/// A synthetic Revit 2024 family document: no levels and no placed record, one element (id 100) whose own graphics draw a box
+/// 2 ft by 1 ft by 3 ft with a corner at the origin. With a `title`, a `PartAtom` names it so and gives the category term
+/// `Generic Models`; with none, the file has no `PartAtom`.
+pub fn family_file(title: Option<&str>) -> Project {
+    family_file_in(title, None)
+}
+
+/// [`family_file`], its box's faces drawn in a material (id 700) of this name and look (colour, transparency 0 to 1).
+pub fn family_file_in(title: Option<&str>, material: Option<(&str, [u8; 3], f32)>) -> Project {
+    let mut p = Project::new(2024);
+    let mut tree = box_tree(100, [2.0, 1.0, 3.0], None);
+    if let Some((name, color, transparency)) = material {
+        for (kind, fields) in tree.values_mut() {
+            if *kind == "Face" {
+                fields[3] = element_id(700);
+            }
+        }
+        p.mats.push(Mat { id: 700, name: name.to_string(), look: Some((color, transparency)) });
+        let mut t = TypeRec::new(700, -2_000_700);
+        t.kind = KIND_MATERIAL;
+        p.types.push(t);
+    }
+    p.graphics.extend(graphics_block(100, &tree_bytes(&tree)));
+    p.extra_ids.push(100);
+    if let Some(title) = title {
+        let atom = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<entry xmlns="http://www.w3.org/2005/Atom" xmlns:A="urn:schemas-autodesk-com:partatom"><title>{title}</title><updated>2023-03-27T12:09:23Z</updated><A:taxonomy><term>adsk:revit</term><label>Autodesk Revit</label></A:taxonomy><category><term>Generic Models</term></category><link rel="design-2d"><A:design-file><A:title>box.rfa</A:title><A:product-version>2024</A:product-version></A:design-file></link></entry>"#
+        );
+        p.extra_streams.push(("PartAtom".to_string(), atom.into_bytes()));
+    }
+    p
 }

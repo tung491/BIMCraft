@@ -3,6 +3,8 @@
 // A release build on Windows is a window, not a console program: no console opens behind it.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+// Only the Revit readers name a file's stand-in in the interface's words.
+#[cfg(feature = "rvt")]
 use bimcraft_i18n::ui_msg;
 
 use std::path::{Path, PathBuf};
@@ -12,7 +14,7 @@ use bimcraft_core::cad::DwgReader;
 use bimcraft_core::engine::Session;
 use bimcraft_core::sample::SAMPLE;
 use bimcraft_ui_egui::control::Control;
-use bimcraft_ui_egui::revit::{Importer, is_revit};
+use bimcraft_ui_egui::revit::{FamilyImporter, Importer, is_revit, is_revit_family};
 use bimcraft_ui_egui::{BimApp, Status, lang};
 use serde_json::json;
 
@@ -20,7 +22,7 @@ mod startup;
 mod wgpu_log;
 
 const USAGE: &str = "USAGE: bimcraft [FILE] [--sample | --highrise | --tower] [--control PORT] [--bench SCENARIO [--bench-out FILE]]
-  FILE       a .bimc project (or a .bimt or earlier .bimcraft) to open, a .bimf family, or an .ifc or .rvt (Revit) file to import
+  FILE       a .bimc project (or a .bimt or earlier .bimcraft) to open, a .bimf family, an .ifc or .rvt (Revit) file to import, or an .rfa (Revit family) to load into the project
   --sample   start on the sample house
   --highrise start on the original 20-storey performance sample
   --tower    start on the 100-storey reference tower with its annotation (1.2 million elements)
@@ -141,7 +143,7 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
             // A family opens in its own document, as a Revit file is read, once the window is up.
-            file if is_revit(Path::new(file)) || bimcraft_core::files::is_family(Path::new(file)) => {
+            file if is_revit(Path::new(file)) || is_revit_family(Path::new(file)) || bimcraft_core::files::is_family(Path::new(file)) => {
                 later = Some(PathBuf::from(file));
                 Ok(())
             }
@@ -183,6 +185,7 @@ fn main() -> ExitCode {
         app.show_start_page();
     }
     app.revit = revit_reader();
+    app.revit_family = revit_family_reader();
     // The user's PyAddins folder, beside the favorites: the Player's scripts and the PyAddins tab's buttons.
     if let Some(store) = bimcraft_pyaddins::Store::default_store() {
         app.use_pyaddins(store);
@@ -388,6 +391,28 @@ fn revit_reader() -> Option<Importer> {
 
 #[cfg(not(feature = "rvt"))]
 fn revit_reader() -> Option<Importer> {
+    None
+}
+
+/// The reader of Revit family files (`.rfa`) the window is given, behind the `rvt` feature as [`revit_reader`] is: a family
+/// it reads is loaded into the open project by the commands it gives.
+#[cfg(feature = "rvt")]
+fn revit_family_reader() -> Option<FamilyImporter> {
+    Some(std::sync::Arc::new(|path: &Path| {
+        let stem = path.file_stem().map_or_else(|| ui_msg!("Family").into(), |s| s.to_string_lossy().into_owned());
+        let family = bimcraft_rvt::import_family_path(path, &stem)?;
+        Ok(bimcraft_ui_egui::revit::LoadedFamily {
+            name: family.name.clone(),
+            category: family.category.clone(),
+            schema: family.schema.clone(),
+            notes: family.skipped.clone(),
+            commands: Box::new(move |has_material, has_family| family.commands(has_material, has_family)),
+        })
+    }))
+}
+
+#[cfg(not(feature = "rvt"))]
+fn revit_family_reader() -> Option<FamilyImporter> {
     None
 }
 

@@ -13,6 +13,11 @@ pub mod data;
 mod ducts;
 pub mod elem_table;
 mod error;
+mod family_constraints;
+pub mod family_doc;
+mod family_forms;
+mod family_nested;
+mod family_types;
 #[cfg(any(test, feature = "testing"))]
 pub mod fixture;
 mod floors;
@@ -41,6 +46,7 @@ mod walls;
 
 pub use container::{BASIC_FILE_INFO, Limits, Revit};
 pub use error::{Error, Result};
+pub use family_doc::{ImportedFamily, MaterialLook, import_family, import_family_path, is_family_file};
 pub use import::{import, import_path, import_path_with_origins};
 
 #[cfg(test)]

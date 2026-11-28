@@ -1107,10 +1107,14 @@ pub(crate) fn fills(tris: &[[P3; 3]], marks: &[P3], tight: &[f64; 6]) -> bool {
         })
 }
 
-/// The two boxes a tree's root gives: round all it draws (`m_bBox`) and round its solids (`m_tightbBox`), feet.
+/// The two boxes a tree's root gives: round all it draws (`m_bBox`) and round its solids (`m_tightbBox`), feet. A schema
+/// whose root has no box round its solids (measured on 2015 and 2017; 2021 has one) checks them against the box round all it draws.
 fn boxes(tree: &Tree, layouts: &Layouts) -> Step<([f64; 6], [f64; 6])> {
     let root = tree.objects.values().next().ok_or("the tree is empty")?;
     let whole = bounds(layouts.get(root, "m_bBox")).ok_or("its graphics give no box")?;
+    if !layouts.has(root.tag, "m_tightbBox") {
+        return Ok((whole, whole));
+    }
     let tight = bounds(layouts.get(root, "m_tightbBox")).ok_or("its graphics give no box round their solids")?;
     Ok((whole, tight))
 }
