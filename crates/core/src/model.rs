@@ -244,6 +244,8 @@ pub const MAX_SLOPE: f64 = 75.0;
 /// `framing` (its rafters worked out as a floor's joists are) and a framing type's `ridge`, held with them.
 /// And a ramp may be drawn along a line (`path`), sketched (`sketch`, its run lines styled `ramp run`) or `flipped`; a build that
 /// reads up to 20 would leave those out and lay it as one straight run. A file of 20 needs no step: it holds none.
+/// 21 also: a mesh form's `stretch`, its triangles multiplied along x, y and z; a build that reads up to 20 would leave it
+/// out and draw the mesh at the size it was read. A file of 20 holds none, so it needs no step.
 pub const FORMAT: u32 = 21;
 /// How far past the model a level reaches without an extent of its own, mm.
 pub const LEVEL_PAST: f64 = 1000.0;
@@ -5950,6 +5952,7 @@ impl Model {
         // 20 to 21: the building codes. `codes_from_386` above takes a file's `building_code`, `stair_rules` and `building_codes` into
         // `codes`; a file of 20 holds none of them, so nothing to do.
         // 20 to 21 (framed walls and framing types) has no step: a file of 20 holds none.
+        // 20 to 21 (a mesh form's `stretch`) has no step: a file of 20 holds none.
         self.format = FORMAT;
     }
 

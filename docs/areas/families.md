@@ -1741,6 +1741,17 @@ data URI is decoded. What the reader can't use (textures, lines and points, spar
 which refuse the file) is listed in `left_out`; a file with nothing to bring in is an error that says what was left out.
 Generic components go to IFC as `IfcBuildingElementProxy`.
 
+A mesh form may have a `stretch`: three factors, numbers or formulas over the family's parameters (`Width / 609.6`), that
+multiply its triangles along the family's x, y and z about its origin, so geometry that came with no parameters of its own is
+sized by the type's. `Form::triangles` gives the stretched triangles, and every reader that takes a form's triangles for
+geometry with a type's values at hand goes through it (`Family::solid`, `Family::conservative_bounds`); the IFC importer's
+`shape_key`, which hashes a definition, takes the factors into its hash. Renaming a parameter renames it in a stretch's formulas, as in a form's other formulas. Each factor must be finite, above 0 and at most
+`MAX_STRETCH` (100000) for every type, and only a mesh form has one. Round parts become elliptical where the three differ.
+The Revit family import doesn't set it yet: its meshes come in at the size the file drew them. Format 21 holds it; a file of 20 has none. Tests:
+`a_mesh_form_is_stretched_by_its_three_factors`, `a_stretch_that_is_no_size_is_refused`,
+`a_file_of_the_format_before_stretch_opens`, `a_stretched_family_is_the_same_size_everywhere`,
+`a_stretch_follows_its_parameter_renamed_and_names_one_it_lacks`.
+
 ## Zooming the family's views (FE-3)
 
 The zoom commands work in each of the document's views, plans, the ceiling plan, elevations and {3D} (an adaptive family's

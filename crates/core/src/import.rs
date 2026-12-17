@@ -2054,6 +2054,8 @@ fn shape_key(forms: &[Form]) -> u64 {
     for f in forms {
         f.material.hash(&mut h);
         f.mesh.iter().flatten().flatten().for_each(|x| x.to_bits().hash(&mut h));
+        // The definition's mesh is hashed as drawn, so what stretches it is part of the shape.
+        format!("{:?}", f.stretch).hash(&mut h);
     }
     h.finish()
 }

@@ -49,7 +49,8 @@ impl Family {
                 if form.mesh.len() > MAX_BUILT {
                     return None;
                 }
-                for p in form.mesh.iter().flatten() {
+                let factors = stretch_factors(form, &mut |e| num(e).ok_or_else(String::new)).ok()?;
+                for p in form.triangles(factors).iter().flatten() {
                     include(&mut out, *p)?;
                 }
                 continue;

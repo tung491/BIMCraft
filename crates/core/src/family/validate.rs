@@ -140,7 +140,7 @@ pub(crate) fn every_formula(f: &Family) -> Vec<(String, &str)> {
         }
     }
     for (i, form) in f.forms.iter().enumerate() {
-        let exprs = form.sketch_exprs().chain([&form.from, &form.to]).chain(&form.visible);
+        let exprs = form.sketch_exprs().chain([&form.from, &form.to]).chain(&form.visible).chain(form.stretch.iter().flatten());
         for e in exprs {
             add(&mut out, &|| format!("form {}", i + 1), e);
         }

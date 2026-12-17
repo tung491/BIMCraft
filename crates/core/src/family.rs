@@ -915,6 +915,11 @@ pub struct Form {
     /// What a void cuts (F10d): none, [`Cuts::Both`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cuts: Option<Cuts>,
+    /// A mesh form's triangles multiplied by these along x, y and z about the family's origin, each a number or a formula:
+    /// geometry that came with no parameters of its own sized by the family's. Only a mesh form has one; none leaves it as
+    /// it is. Round parts become elliptical where the three differ.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stretch: Option<[Expr; 3]>,
 }
 
 /// What a void cuts (F10d): the solid forms listed before it that it reaches, and in a door's or a window's family the wall
@@ -947,6 +952,34 @@ impl Form {
     pub fn cuts(&self) -> Cuts {
         self.cuts.unwrap_or_default()
     }
+
+    /// Its mesh with each point's x, y and z multiplied by `factors` (what [`stretch_factors`] works out): the mesh itself,
+    /// not a copy, at `[1.0; 3]`.
+    pub fn triangles(&self, factors: [f64; 3]) -> std::borrow::Cow<'_, [[P3; 3]]> {
+        if factors == [1.0; 3] {
+            return std::borrow::Cow::Borrowed(self.mesh.as_slice());
+        }
+        let [x, y, z] = factors;
+        std::borrow::Cow::Owned(self.mesh.iter().map(|t| t.map(|p| [p[0] * x, p[1] * y, p[2] * z])).collect())
+    }
+}
+
+/// The most a mesh form is stretched by along an axis.
+pub const MAX_STRETCH: f64 = 100_000.0;
+
+/// A form's three stretch factors worked out by `num` (a family's values): 1 for a form with no `stretch`. Each must be
+/// finite, above 0 and at most [`MAX_STRETCH`].
+pub fn stretch_factors<'a>(form: &'a Form, num: &mut dyn FnMut(&'a Expr) -> Result<f64, String>) -> Result<[f64; 3], String> {
+    let Some(stretch) = &form.stretch else { return Ok([1.0; 3]) };
+    let mut out = [1.0; 3];
+    for (k, (e, axis)) in stretch.iter().zip(["x", "y", "z"]).enumerate() {
+        let f = num(e)?;
+        if !f.is_finite() || f <= 0.0 || f > MAX_STRETCH {
+            return Err(format!("its stretch along {axis} works out to {f}; it must be above 0 and at most {MAX_STRETCH}"));
+        }
+        out[k] = f;
+    }
+    Ok(out)
 }
 
 fn is_zero_i32(x: &i32) -> bool {
@@ -999,6 +1032,8 @@ struct FormIn {
     visibility: Option<Visibility>,
     #[serde(default)]
     cuts: Option<Cuts>,
+    #[serde(default)]
+    stretch: Option<[Expr; 3]>,
 }
 
 impl TryFrom<FormIn> for Form {
@@ -1048,6 +1083,7 @@ impl TryFrom<FormIn> for Form {
             twist: f.twist,
             visibility: f.visibility,
             cuts: f.cuts,
+            stretch: f.stretch,
         })
     }
 }
@@ -1902,6 +1938,7 @@ impl Family {
             form.all_lines_mut().flat_map(sketch::FormLine::exprs_mut).for_each(&mut expr);
             [&mut form.from, &mut form.to].into_iter().for_each(&mut expr);
             form.visible.iter_mut().for_each(&mut expr);
+            form.stretch.iter_mut().flatten().for_each(&mut expr);
             if form.material == old {
                 form.material = new.to_string();
             }
@@ -2286,6 +2323,9 @@ impl Family {
             if form.cuts.is_some() && !form.void {
                 return Err(format!("{who}: `cuts` says what a void cuts; a solid form cuts nothing, so leave it out"));
             }
+            if form.stretch.is_some() && form.mesh.is_empty() {
+                return Err(format!("{who}: `stretch` sizes a `mesh`; a `sketch` is sized by its own lines, so leave it out"));
+            }
             if form.revolves() && !form.mesh.is_empty() {
                 return Err(format!("{who}: a `mesh` is as it is; an `axis` turns a `sketch`, a `profile` or a `circle`"));
             }
@@ -2299,7 +2339,12 @@ impl Family {
             if !self.parameters.iter().any(|p| p.name == form.material && p.kind == Kind::Material) {
                 material_ok(&who, &form.material)?;
             }
-            let mut exprs = form.all_lines().flat_map(sketch::FormLine::exprs).chain([&form.from, &form.to]).chain(&form.visible);
+            let mut exprs = form
+                .all_lines()
+                .flat_map(sketch::FormLine::exprs)
+                .chain([&form.from, &form.to])
+                .chain(&form.visible)
+                .chain(form.stretch.iter().flatten());
             if exprs.any(|e| matches!(e, Expr::Formula(f) if long(f))) {
                 return Err(format!("{who}: a formula of it is longer than {MAX_FORMULA} characters"));
             }
@@ -2775,7 +2820,8 @@ impl Family {
             _ => form.material.clone(),
         };
         let piece = if !form.mesh.is_empty() {
-            mesh(&form.mesh, material)?
+            let factors = stretch_factors(form, &mut num)?;
+            mesh(&form.triangles(factors), material)?
         } else if form.kind() != forms::FormKind::Extrusion && form.kind() != forms::FormKind::Revolve {
             let frame = self.frame(&form.host).map_err(|e| format!("its host: {e}"))?;
             let (tris, plan) = forms::build(form, &frame, &mut num)?.unwrap_or_default();

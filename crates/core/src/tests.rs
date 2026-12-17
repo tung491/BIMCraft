@@ -1,6 +1,7 @@
 //! The engine driven the way every front end drives it: commands with JSON params, and checked
 //! through commands too.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -7963,4 +7964,141 @@ fn a_wall_of_an_unknown_type_says_its_area_is_unknown() {
     let warnings = m.warnings();
     assert!(warnings.iter().any(|w| w.contains(&format!("wall {id}")) && w.contains("No Such Type")), "{warnings:?}");
     assert!(m.quantities(id).is_none(), "no area is known");
+}
+
+/// A unit cube's twelve triangles, 0 to 1 mm, outward.
+fn unit_cube() -> Value {
+    let p = |x: f64, y: f64, z: f64| json!([x, y, z]);
+    let quads = [
+        [p(0., 0., 0.), p(0., 1., 0.), p(1., 1., 0.), p(1., 0., 0.)],
+        [p(0., 0., 1.), p(1., 0., 1.), p(1., 1., 1.), p(0., 1., 1.)],
+        [p(0., 0., 0.), p(1., 0., 0.), p(1., 0., 1.), p(0., 0., 1.)],
+        [p(0., 1., 0.), p(0., 1., 1.), p(1., 1., 1.), p(1., 1., 0.)],
+        [p(0., 0., 0.), p(0., 0., 1.), p(0., 1., 1.), p(0., 1., 0.)],
+        [p(1., 0., 0.), p(1., 1., 0.), p(1., 1., 1.), p(1., 0., 1.)],
+    ];
+    let tris: Vec<Value> = quads.iter().flat_map(|[a, b, c, d]| [json!([a, b, c]), json!([a, c, d])]).collect();
+    json!(tris)
+}
+
+/// A family of one mesh form, the unit cube, stretched by `stretch`, with length parameters Width 2000, Depth 1000, Height 500.
+fn stretched_cube(stretch: Value) -> Value {
+    json!({"name": "Crate", "category": "generic",
+        "parameters": [{"name": "Width", "kind": "length", "value": 2000}, {"name": "Depth", "kind": "length", "value": 1000},
+                       {"name": "Height", "kind": "length", "value": 500}],
+        "types": {"Crate": {}}, "forms": [{"mesh": unit_cube(), "stretch": stretch}]})
+}
+
+#[test]
+fn a_mesh_form_is_stretched_by_its_three_factors() {
+    let mut s = Session::new();
+    run(&mut s, "family", stretched_cube(json!(["Width", "Depth", "Height"])));
+    let f = &s.model.families["Crate"];
+    let pieces = f.pieces(&f.values("Crate", &BTreeMap::new()).unwrap()).unwrap();
+    let mut b = [f64::INFINITY, f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    for p in pieces.iter().flat_map(|p| p.tris.iter()).flatten() {
+        for k in 0..3 {
+            b[k] = b[k].min(p[k]);
+            b[k + 3] = b[k + 3].max(p[k]);
+        }
+    }
+    assert_eq!(b, [0.0, 0.0, 0.0, 2000.0, 1000.0, 500.0]);
+    // A second type of another width is stretched by its own values.
+    run(&mut s, "family", json!({"name": "Crate", "types": {"Crate": {}, "Long": {"Width": 4000}}}));
+    let f = &s.model.families["Crate"];
+    let long = f.pieces(&f.values("Long", &BTreeMap::new()).unwrap()).unwrap();
+    let far = long.iter().flat_map(|p| p.tris.iter()).flatten().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max);
+    assert_eq!(far, 4000.0);
+}
+
+#[test]
+fn a_stretch_that_is_no_size_is_refused() {
+    for bad in [json!([0, 1, 1]), json!(["Width", -2, 1]), json!([1, 1, 100001])] {
+        let mut s = Session::new();
+        let e = s.execute("family", &stretched_cube(bad.clone())).unwrap_err();
+        assert!(e.contains("form 1"), "{bad}: {e}");
+    }
+    let mut s = Session::new();
+    let sketched = json!({"name": "Slab", "types": {"A": {}},
+        "forms": [{"profile": [[0, 0], [100, 0], [100, 100], [0, 100]], "to": 100, "stretch": [1, 1, 2]}]});
+    let e = s.execute("family", &sketched).unwrap_err();
+    assert!(e.contains("mesh"), "{e}");
+}
+
+#[test]
+fn a_file_of_the_format_before_stretch_opens() {
+    use crate::model::{FORMAT, Model};
+    let mut s = Session::new();
+    run(&mut s, "family", json!({"name": "Crate", "types": {"Crate": {}}, "forms": [{"mesh": unit_cube()}]}));
+    let mut file: serde_json::Value = serde_json::from_str(&s.model.to_json().unwrap()).unwrap();
+    file["format"] = json!(20);
+    let (m, left_out) = Model::read(&file.to_string()).unwrap();
+    assert_eq!((m.format, left_out.len()), (FORMAT, 0));
+    assert!(m.families["Crate"].forms[0].stretch.is_none());
+}
+
+#[test]
+fn a_stretched_family_is_the_same_size_everywhere() {
+    use crate::render::{self, Prim};
+    let mut s = Session::new();
+    run(&mut s, "family", stretched_cube(json!(["Width", "Depth", "Height"])));
+    let id = run(&mut s, "component", json!({"family": "Crate", "type": "Crate", "at": [0, 0]}))["id"].as_u64().unwrap();
+    let size = |pts: &mut dyn Iterator<Item = [f64; 3]>| {
+        let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for p in pts {
+            for k in 0..3 {
+                (lo[k], hi[k]) = (lo[k].min(p[k]), hi[k].max(p[k]));
+            }
+        }
+        [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]]
+    };
+    let near = |what: &str, got: [f64; 3], want: [f64; 3]| {
+        assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() <= 1.0), "{what}: {got:?}, not {want:?}");
+    };
+    // The plan: what it draws of the component, back in millimetres.
+    let plan = render::plan(&s.model, 100000, 2000, 1500);
+    let mut drawn = plan.prims.iter().zip(&plan.owners).filter(|(_, o)| **o == Some(id)).flat_map(|(p, _)| match p {
+        Prim::Line { pts, .. } => pts.clone(),
+        _ => Vec::new(),
+    });
+    let flat = size(&mut drawn.by_ref().map(|q| plan.view.mm(q)).map(|p| [p.0, p.1, 0.0]));
+    near("the plan", flat, [2000.0, 1000.0, 0.0]);
+    // The 3D scene's solids of it.
+    let solids = crate::view3d::solids(&s.model);
+    near("3D", size(&mut solids.iter().filter(|x| x.owner() == id).flat_map(|x| x.triangles()).flatten()), [2000.0, 1000.0, 500.0]);
+    // The spatial bounds.
+    match crate::bounds::BoundsCache::new(1 << 24).get(&s.model, id) {
+        crate::bounds::Bounds::Box([lo, hi]) => near("bounds", [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]], [2000.0, 1000.0, 500.0]),
+        other => panic!("bounds: {other:?}"),
+    }
+    // The IFC face set's points, in the file's unit.
+    let file = crate::ifc::export(&s.model);
+    let numbers: Vec<f64> = file
+        .lines()
+        .filter_map(|l| l.split_once("=IFCCARTESIANPOINTLIST3D(").map(|(_, rest)| rest))
+        .flat_map(|l| {
+            l.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == 'E'))
+                .filter_map(|t| t.parse().ok())
+                .collect::<Vec<f64>>()
+        })
+        .collect();
+    let mut points = numbers.as_chunks::<3>().0.iter().copied();
+    let ifc = size(&mut points);
+    let metres = ifc[0] < 10.0;
+    near("IFC", ifc.map(|v| if metres { v * 1000.0 } else { v }), [2000.0, 1000.0, 500.0]);
+}
+
+#[test]
+fn a_stretch_follows_its_parameter_renamed_and_names_one_it_lacks() {
+    let mut s = Session::new();
+    run(&mut s, "family", stretched_cube(json!(["Width", "Depth", "Height"])));
+    run(&mut s, "family", json!({"name": "Crate", "parameter": {"name": "Width", "rename": "Span"}}));
+    let f = &s.model.families["Crate"];
+    let stretch = serde_json::to_value(&f.forms[0].stretch).unwrap();
+    assert_eq!(stretch[0], json!("Span"), "{stretch}");
+    let pieces = f.pieces(&f.values("Crate", &BTreeMap::new()).unwrap()).unwrap();
+    let far = pieces.iter().flat_map(|p| p.tris.iter()).flatten().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max);
+    assert_eq!(far, 2000.0);
+    let e = Session::new().execute("family", &stretched_cube(json!(["Nope", 1, 1]))).unwrap_err();
+    assert!(e.contains("form 1") && e.contains("Nope"), "{e}");
 }
